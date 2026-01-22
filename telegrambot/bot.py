@@ -60,15 +60,16 @@ def _create_video_from_photos_sync(
                         if img.mode != "RGB":
                             img = img.convert("RGB")
 
-                        img.thumbnail(TARGET_SIZE, Image.Resampling.LANCZOS)
-
-                        background = Image.new("RGB", TARGET_SIZE, (255, 255, 255))
-                        x = (TARGET_SIZE[0] - img.size[0]) // 2
-                        y = (TARGET_SIZE[1] - img.size[1]) // 2
-                        background.paste(img, (x, y))
+                        # Crop to fill target size (no white borders)
+                        fitted = ImageOps.fit(
+                            img,
+                            TARGET_SIZE,
+                            method=Image.Resampling.LANCZOS,
+                            centering=(0.5, 0.5),
+                        )
 
                         processed_path = os.path.join(work_dir, f"frame_{idx:03d}.jpg")
-                        background.save(processed_path, "JPEG", quality=85)
+                        fitted.save(processed_path, "JPEG", quality=85)
                         processed_paths.append(processed_path)
                 except Exception as exc:
                     logger.warning("Не удалось обработать фото %s: %s", photo_path, exc)
