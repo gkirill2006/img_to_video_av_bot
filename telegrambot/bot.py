@@ -2,12 +2,13 @@ import asyncio
 import logging
 import os
 import tempfile
+import time
 from typing import List, Optional
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
@@ -21,8 +22,10 @@ from user_states import VideoStates
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-DURATION_PER_PHOTO = 1.5
-TARGET_SIZE = (720, 1280)
+DEFAULT_PHOTO_DURATION = 1.5
+MIN_VIDEO_SECONDS = 8
+MAX_VIDEO_SECONDS = 300
+TARGET_SIZE = (1080, 1440)
 
 
 def get_main_keyboard() -> ReplyKeyboardMarkup:
@@ -99,8 +102,13 @@ def _create_video_from_photos_sync(
 async def create_video_from_photos(
     photo_paths: List[str],
     output_path: str,
-    duration_per_photo: float = DURATION_PER_PHOTO,
+    duration_per_photo: float = DEFAULT_PHOTO_DURATION,
 ) -> Optional[str]:
+    photo_count = max(len(photo_paths), 1)
+    min_per_photo = MIN_VIDEO_SECONDS / photo_count
+    max_per_photo = MAX_VIDEO_SECONDS / photo_count
+    duration_per_photo = min(max(duration_per_photo, min_per_photo), max_per_photo)
+
     return await asyncio.to_thread(
         _create_video_from_photos_sync,
         photo_paths,
@@ -118,6 +126,28 @@ async def download_photos(file_ids: List[str], target_dir: str, bot: Bot) -> Lis
         await bot.download_file(file.file_path, local_path)
         photo_paths.append(local_path)
     return photo_paths
+
+
+async def add_photo_to_state(message: types.Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    photos = data.get("photos", [])
+    photos.append(message.photo[-1].file_id)
+
+    media_group_id = message.media_group_id
+    last_group_id = data.get("last_media_group_id")
+    should_notify = media_group_id is None or media_group_id != last_group_id
+
+    await state.update_data(
+        photos=photos,
+        last_media_group_id=media_group_id,
+        last_photo_at=time.monotonic(),
+    )
+
+    if should_notify:
+        await message.answer(
+            "Фото получены. Можно отправить еще или нажмите «✅ Готово».",
+            reply_markup=get_collect_keyboard(),
+        )
 
 
 if not TOKEN:
@@ -141,7 +171,7 @@ async def cmd_start(message: types.Message, state: FSMContext) -> None:
 @dp.message(F.text == "🎬 Создать видео из картинок")
 async def start_video(message: types.Message, state: FSMContext) -> None:
     await state.set_state(VideoStates.waiting_for_photos)
-    await state.update_data(photos=[])
+    await state.set_data({"photos": [], "last_media_group_id": None, "last_photo_at": None})
     await message.answer(
         "Отправьте 2 или больше фотографий.\n"
         "Когда закончите, нажмите «✅ Готово».",
@@ -156,17 +186,16 @@ async def cancel(message: types.Message, state: FSMContext) -> None:
     await message.answer("Действие отменено.", reply_markup=get_main_keyboard())
 
 
+@dp.message(StateFilter(None), F.photo)
+async def start_with_photo(message: types.Message, state: FSMContext) -> None:
+    await state.set_state(VideoStates.waiting_for_photos)
+    await state.set_data({"photos": [], "last_media_group_id": None, "last_photo_at": None})
+    await add_photo_to_state(message, state)
+
+
 @dp.message(VideoStates.waiting_for_photos, F.photo)
 async def collect_photos(message: types.Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    photos = data.get("photos", [])
-    photos.append(message.photo[-1].file_id)
-    await state.update_data(photos=photos)
-
-    await message.answer(
-        f"Добавлено фото: {len(photos)}. Нажмите «✅ Готово», когда закончите.",
-        reply_markup=get_collect_keyboard(),
-    )
+    await add_photo_to_state(message, state)
 
 
 @dp.message(VideoStates.waiting_for_photos, F.text == "✅ Готово")
@@ -174,11 +203,17 @@ async def finish_photos(message: types.Message, state: FSMContext) -> None:
     data = await state.get_data()
     photos = data.get("photos", [])
     if len(photos) < 2:
-        await message.answer(
-            "Нужно минимум 2 фотографии. Отправьте еще фото или нажмите «❌ Отменить».",
-            reply_markup=get_collect_keyboard(),
-        )
-        return
+        last_photo_at = data.get("last_photo_at")
+        if last_photo_at and time.monotonic() - last_photo_at < 1.0:
+            await asyncio.sleep(1.0)
+            data = await state.get_data()
+            photos = data.get("photos", [])
+        if len(photos) < 2:
+            await message.answer(
+                "Нужно минимум 2 фотографии. Отправьте еще фото или нажмите «❌ Отменить».",
+                reply_markup=get_collect_keyboard(),
+            )
+            return
 
     await state.set_state(VideoStates.processing)
     await message.answer("🎬 Создаю видео, это может занять немного времени...")
@@ -227,7 +262,7 @@ async def processing_messages(message: types.Message) -> None:
     await message.answer("🎬 Видео создается, пожалуйста, подождите...")
 
 
-@dp.message()
+@dp.message(F.text)
 async def fallback(message: types.Message) -> None:
     await message.answer(
         "Нажмите «🎬 Создать видео из картинок», чтобы начать.",
