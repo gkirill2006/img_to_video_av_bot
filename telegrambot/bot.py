@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import subprocess
 import tempfile
 import time
 from typing import List, Optional
@@ -12,7 +13,6 @@ from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
-from moviepy.editor import ImageSequenceClip
 from PIL import Image, ImageOps
 
 from config import TOKEN
@@ -78,23 +78,58 @@ def _create_video_from_photos_sync(
                 logger.error("Не удалось обработать ни одной фотографии")
                 return None
 
-            clip = ImageSequenceClip(
-                processed_paths,
-                durations=[duration_per_photo] * len(processed_paths),
-            )
-            try:
-                clip.write_videofile(
-                    output_path,
-                    fps=24,
-                    codec="libx264",
-                    audio=False,
-                    verbose=False,
-                    logger=None,
-                )
-            finally:
-                clip.close()
+            concat_file = os.path.join(work_dir, "inputs.txt")
+            with open(concat_file, "w", encoding="utf-8") as file:
+                for frame_path in processed_paths:
+                    file.write(f"file '{frame_path}'\n")
+                    file.write(f"duration {duration_per_photo:.6f}\n")
+                file.write(f"file '{processed_paths[-1]}'\n")
 
-        return output_path
+            codecs = ["libx264", "mpeg4"]
+            for codec in codecs:
+                command = [
+                    "ffmpeg",
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    concat_file,
+                    "-r",
+                    "24",
+                    "-c:v",
+                    codec,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    "-an",
+                    output_path,
+                ]
+
+                result = subprocess.run(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+
+                if result.returncode == 0 and os.path.exists(output_path):
+                    return output_path
+
+                logger.error(
+                    "FFmpeg завершился с ошибкой (codec=%s, code=%s): %s",
+                    codec,
+                    result.returncode,
+                    (result.stderr or "no stderr").strip(),
+                )
+
+            return None
+
     except Exception as exc:
         logger.exception("Ошибка при создании видео: %s", exc)
         return None

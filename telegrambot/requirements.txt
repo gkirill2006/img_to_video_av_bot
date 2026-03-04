@@ -1,5 +1,3 @@
 aiogram==3.4
 python-dotenv
-numpy==1.26.4
 Pillow
-moviepy==1.0.3
